@@ -1,0 +1,19 @@
+# ZeroClaw config for local Ollama
+# Copy to %USERPROFILE%\.zeroclaw\config.toml (or your workspace config path)
+# Prerequisites: Ollama installed and running (ollama serve, ollama pull <model>)
+
+default_provider = "ollama"
+default_model = "llama3.2"
+default_temperature = 0.7
+
+# Optional: only if Ollama is not on localhost:11434
+# api_url = "http://localhost:11434"
+
+# Optional: reasoning/thinking for models that support it (e.g. llama3.2, qwen3)
+# [provider]
+# reasoning_level = "high"
+
+[gateway]
+port = 42617
+host = "127.0.0.1"
+allow_public_bind = false
