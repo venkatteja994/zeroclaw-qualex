@@ -253,6 +253,8 @@ struct ChannelRuntimeContext {
     query_classification: crate::config::QueryClassificationConfig,
     model_routes: Vec<crate::config::ModelRouteConfig>,
     approval_manager: Arc<ApprovalManager>,
+    /// When true, Telegram messages are answered only via qualex_completion (no LLM/tool loop).
+    qualex_telegram_only: bool,
 }
 
 #[derive(Clone)]
@@ -976,6 +978,25 @@ fn is_non_cli_tool_excluded(ctx: &ChannelRuntimeContext, tool_name: &str) -> boo
         .unwrap_or_else(|e| e.into_inner())
         .iter()
         .any(|excluded| excluded == tool_name)
+}
+
+/// Run qualex_completion with the message content for Telegram qualex-only mode.
+/// Returns the Qualex reply text on success, or None if the tool is missing or execution failed.
+async fn run_qualex_telegram_only(
+    ctx: &ChannelRuntimeContext,
+    msg: &traits::ChannelMessage,
+) -> Option<String> {
+    let tool = ctx
+        .tools_registry
+        .iter()
+        .find(|t| t.name() == "qualex_completion")?;
+    let args = serde_json::json!({ "prompt": msg.content });
+    let result = tool.execute(args).await.ok()?;
+    if result.success {
+        Some(result.output)
+    } else {
+        result.error.map(|e| format!("Qualex error: {e}"))
+    }
 }
 
 fn build_runtime_tool_visibility_prompt(
@@ -2913,6 +2934,32 @@ async fn process_channel_message(
         return;
     }
 
+    // Telegram + Qualex: answer every message only via qualex_completion (no LLM/tool loop).
+    if msg.channel == "telegram" && ctx.qualex_telegram_only {
+        if let Some(response) = run_qualex_telegram_only(ctx.as_ref(), &msg).await {
+            let history_key = conversation_history_key(&msg);
+            append_sender_turn(ctx.as_ref(), &history_key, ChatMessage::user(&msg.content));
+            append_sender_turn(ctx.as_ref(), &history_key, ChatMessage::assistant(&response));
+            if let Some(channel) = target_channel.as_ref() {
+                let _ = channel
+                    .send(
+                        &SendMessage::new(response, &msg.reply_target)
+                            .in_thread(msg.thread_ts.clone()),
+                    )
+                    .await;
+            }
+        } else if let Some(channel) = target_channel.as_ref() {
+            let err_msg = "Qualex is enabled for Telegram but the qualex_completion tool failed or is not available. Check [qualex] config and that the Qualex backend is running.";
+            let _ = channel
+                .send(
+                    &SendMessage::new(err_msg, &msg.reply_target)
+                        .in_thread(msg.thread_ts.clone()),
+                )
+                .await;
+        }
+        return;
+    }
+
     let history_key = conversation_history_key(&msg);
     // Try classification first, fall back to sender/default route
     let route = classify_message_route(ctx.as_ref(), &msg.content)
@@ -4559,7 +4606,55 @@ pub async fn doctor_channels(config: Config) -> Result<()> {
 
 /// Start all configured channels and route messages to the agent
 #[allow(clippy::too_many_lines)]
+/// If [qualex] auto_start and start_command are set, spawn the Qualex backend process
+/// so it is running when channels start. Does not wait for the backend to be ready.
+fn maybe_spawn_qualex_backend(qualex: &crate::config::QualexConfig) -> Result<()> {
+    if !qualex.enabled || !qualex.auto_start {
+        return Ok(());
+    }
+    let cmd = qualex
+        .start_command
+        .as_deref()
+        .filter(|s| !s.trim().is_empty());
+    let Some(cmd) = cmd else {
+        return Ok(());
+    };
+
+    let mut child = if cfg!(target_os = "windows") {
+        let mut c = Command::new("cmd");
+        c.args(["/c", cmd]);
+        if let Some(ref dir) = qualex.working_dir {
+            let path = Path::new(dir);
+            if path.is_dir() {
+                c.current_dir(path);
+            }
+        }
+        c.spawn()
+    } else {
+        let mut c = Command::new("sh");
+        c.args(["-c", cmd]);
+        if let Some(ref dir) = qualex.working_dir {
+            let path = Path::new(dir);
+            if path.is_dir() {
+                c.current_dir(path);
+            }
+        }
+        c.spawn()
+    }
+    .context("Failed to start Qualex backend process")?;
+
+    let _ = child.stdin.take();
+    println!("  ✅ Qualex backend started");
+    Ok(())
+}
+
 pub async fn start_channels(config: Config) -> Result<()> {
+    if config.qualex.enabled && config.qualex.auto_start {
+        if let Err(e) = maybe_spawn_qualex_backend(&config.qualex) {
+            tracing::warn!("Qualex auto_start failed (channels will still run): {e}");
+        }
+    }
+
     let provider_name = resolved_default_provider(&config);
     let provider_runtime_options = providers::ProviderRuntimeOptions {
         auth_profile_override: None,
@@ -4896,6 +4991,7 @@ pub async fn start_channels(config: Config) -> Result<()> {
         query_classification: config.query_classification.clone(),
         model_routes: config.model_routes.clone(),
         approval_manager: Arc::new(ApprovalManager::from_config(&config.autonomy)),
+        qualex_telegram_only: config.qualex.enabled,
     });
 
     run_message_dispatch_loop(rx, runtime_ctx, max_in_flight_messages).await;
@@ -5222,6 +5318,7 @@ mod tests {
             approval_manager: Arc::new(ApprovalManager::from_config(
                 &crate::config::AutonomyConfig::default(),
             )),
+            qualex_telegram_only: false,
         };
 
         assert!(compact_sender_history(&ctx, &sender));
@@ -5276,6 +5373,7 @@ mod tests {
             approval_manager: Arc::new(ApprovalManager::from_config(
                 &crate::config::AutonomyConfig::default(),
             )),
+            qualex_telegram_only: false,
         };
 
         append_sender_turn(&ctx, &sender, ChatMessage::user("hello"));
@@ -5333,6 +5431,7 @@ mod tests {
             approval_manager: Arc::new(ApprovalManager::from_config(
                 &crate::config::AutonomyConfig::default(),
             )),
+            qualex_telegram_only: false,
         };
 
         assert!(rollback_orphan_user_turn(&ctx, &sender, "pending"));
@@ -5931,6 +6030,7 @@ BTC is currently around $65,000 based on latest tool output."#
             approval_manager: Arc::new(ApprovalManager::from_config(
                 &crate::config::AutonomyConfig::default(),
             )),
+            qualex_telegram_only: false,
         });
 
         process_channel_message(
@@ -6008,6 +6108,7 @@ BTC is currently around $65,000 based on latest tool output."#
             )),
             multimodal: crate::config::MultimodalConfig::default(),
             hooks: None,
+            qualex_telegram_only: false,
         });
 
         process_channel_message(
@@ -6072,6 +6173,7 @@ BTC is currently around $65,000 based on latest tool output."#
             )),
             multimodal: crate::config::MultimodalConfig::default(),
             hooks: None,
+            qualex_telegram_only: false,
         });
 
         process_channel_message(
@@ -6150,6 +6252,7 @@ BTC is currently around $65,000 based on latest tool output."#
             hooks: None,
             query_classification: crate::config::QueryClassificationConfig::default(),
             model_routes: Vec::new(),
+            qualex_telegram_only: false,
         });
 
         process_channel_message(
@@ -6227,6 +6330,7 @@ BTC is currently around $65,000 based on latest tool output."#
             hooks: None,
             query_classification: crate::config::QueryClassificationConfig::default(),
             model_routes: Vec::new(),
+            qualex_telegram_only: false,
         });
 
         process_channel_message(
@@ -6296,6 +6400,7 @@ BTC is currently around $65,000 based on latest tool output."#
             approval_manager: Arc::new(ApprovalManager::from_config(
                 &crate::config::AutonomyConfig::default(),
             )),
+            qualex_telegram_only: false,
         });
 
         process_channel_message(
@@ -6360,6 +6465,7 @@ BTC is currently around $65,000 based on latest tool output."#
             approval_manager: Arc::new(ApprovalManager::from_config(
                 &crate::config::AutonomyConfig::default(),
             )),
+            qualex_telegram_only: false,
         });
 
         process_channel_message(
@@ -6433,6 +6539,7 @@ BTC is currently around $65,000 based on latest tool output."#
             approval_manager: Arc::new(ApprovalManager::from_config(
                 &crate::config::AutonomyConfig::default(),
             )),
+            qualex_telegram_only: false,
         });
 
         process_channel_message(
@@ -6534,6 +6641,7 @@ BTC is currently around $65,000 based on latest tool output."#
             query_classification: crate::config::QueryClassificationConfig::default(),
             model_routes: Vec::new(),
             approval_manager: Arc::new(ApprovalManager::from_config(&autonomy_cfg)),
+            qualex_telegram_only: false,
         });
         assert_eq!(
             runtime_ctx
@@ -6669,6 +6777,7 @@ BTC is currently around $65,000 based on latest tool output."#
             query_classification: crate::config::QueryClassificationConfig::default(),
             model_routes: Vec::new(),
             approval_manager: Arc::new(ApprovalManager::from_config(&autonomy_cfg)),
+            qualex_telegram_only: false,
         });
         assert_eq!(
             runtime_ctx
@@ -6779,6 +6888,7 @@ BTC is currently around $65,000 based on latest tool output."#
             query_classification: crate::config::QueryClassificationConfig::default(),
             model_routes: Vec::new(),
             approval_manager,
+            qualex_telegram_only: false,
         });
 
         process_channel_message(
@@ -6884,6 +6994,7 @@ BTC is currently around $65,000 based on latest tool output."#
             query_classification: crate::config::QueryClassificationConfig::default(),
             model_routes: Vec::new(),
             approval_manager,
+            qualex_telegram_only: false,
         });
 
         process_channel_message(
@@ -6979,6 +7090,7 @@ BTC is currently around $65,000 based on latest tool output."#
             query_classification: crate::config::QueryClassificationConfig::default(),
             model_routes: Vec::new(),
             approval_manager: Arc::new(ApprovalManager::from_config(&autonomy_cfg)),
+            qualex_telegram_only: false,
         });
 
         process_channel_message(
@@ -7118,6 +7230,7 @@ BTC is currently around $65,000 based on latest tool output."#
             query_classification: crate::config::QueryClassificationConfig::default(),
             model_routes: Vec::new(),
             approval_manager: Arc::new(ApprovalManager::from_config(&autonomy_cfg)),
+            qualex_telegram_only: false,
         });
 
         process_channel_message(
@@ -7263,6 +7376,7 @@ BTC is currently around $65,000 based on latest tool output."#
             query_classification: crate::config::QueryClassificationConfig::default(),
             model_routes: Vec::new(),
             approval_manager: Arc::new(ApprovalManager::from_config(&autonomy_cfg)),
+            qualex_telegram_only: false,
         });
 
         process_channel_message(
@@ -7378,6 +7492,7 @@ BTC is currently around $65,000 based on latest tool output."#
             query_classification: crate::config::QueryClassificationConfig::default(),
             model_routes: Vec::new(),
             approval_manager: Arc::new(ApprovalManager::from_config(&autonomy_cfg)),
+            qualex_telegram_only: false,
         });
 
         process_channel_message(
@@ -7473,6 +7588,7 @@ BTC is currently around $65,000 based on latest tool output."#
             query_classification: crate::config::QueryClassificationConfig::default(),
             model_routes: Vec::new(),
             approval_manager: Arc::new(ApprovalManager::from_config(&autonomy_cfg)),
+            qualex_telegram_only: false,
         });
 
         process_channel_message(
@@ -7587,6 +7703,7 @@ BTC is currently around $65,000 based on latest tool output."#
             query_classification: crate::config::QueryClassificationConfig::default(),
             model_routes: Vec::new(),
             approval_manager: Arc::new(ApprovalManager::from_config(&autonomy_cfg)),
+            qualex_telegram_only: false,
         });
 
         process_channel_message(
@@ -7704,6 +7821,7 @@ BTC is currently around $65,000 based on latest tool output."#
             approval_manager: Arc::new(ApprovalManager::from_config(
                 &crate::config::AutonomyConfig::default(),
             )),
+            qualex_telegram_only: false,
         });
 
         process_channel_message(
@@ -7780,6 +7898,7 @@ BTC is currently around $65,000 based on latest tool output."#
             approval_manager: Arc::new(ApprovalManager::from_config(
                 &crate::config::AutonomyConfig::default(),
             )),
+            qualex_telegram_only: false,
         });
 
         process_channel_message(
@@ -7871,6 +7990,7 @@ BTC is currently around $65,000 based on latest tool output."#
             approval_manager: Arc::new(ApprovalManager::from_config(
                 &crate::config::AutonomyConfig::default(),
             )),
+            qualex_telegram_only: false,
         });
 
         process_channel_message(
@@ -8011,6 +8131,7 @@ BTC is currently around $65,000 based on latest tool output."#
             approval_manager: Arc::new(ApprovalManager::from_config(
                 &crate::config::AutonomyConfig::default(),
             )),
+            qualex_telegram_only: false,
         });
 
         maybe_apply_runtime_config_update(runtime_ctx.as_ref())
@@ -8108,6 +8229,7 @@ BTC is currently around $65,000 based on latest tool output."#
             approval_manager: Arc::new(ApprovalManager::from_config(
                 &crate::config::AutonomyConfig::default(),
             )),
+            qualex_telegram_only: false,
         });
 
         process_channel_message(
@@ -8173,6 +8295,7 @@ BTC is currently around $65,000 based on latest tool output."#
             approval_manager: Arc::new(ApprovalManager::from_config(
                 &crate::config::AutonomyConfig::default(),
             )),
+            qualex_telegram_only: false,
         });
 
         process_channel_message(
@@ -8350,6 +8473,7 @@ BTC is currently around $65,000 based on latest tool output."#
             approval_manager: Arc::new(ApprovalManager::from_config(
                 &crate::config::AutonomyConfig::default(),
             )),
+            qualex_telegram_only: false,
         });
 
         let (tx, rx) = tokio::sync::mpsc::channel::<traits::ChannelMessage>(4);
@@ -8435,6 +8559,7 @@ BTC is currently around $65,000 based on latest tool output."#
             approval_manager: Arc::new(ApprovalManager::from_config(
                 &crate::config::AutonomyConfig::default(),
             )),
+            qualex_telegram_only: false,
         });
 
         let (tx, rx) = tokio::sync::mpsc::channel::<traits::ChannelMessage>(8);
@@ -8532,6 +8657,7 @@ BTC is currently around $65,000 based on latest tool output."#
             approval_manager: Arc::new(ApprovalManager::from_config(
                 &crate::config::AutonomyConfig::default(),
             )),
+            qualex_telegram_only: false,
         });
 
         let (tx, rx) = tokio::sync::mpsc::channel::<traits::ChannelMessage>(8);
@@ -8611,6 +8737,7 @@ BTC is currently around $65,000 based on latest tool output."#
             approval_manager: Arc::new(ApprovalManager::from_config(
                 &crate::config::AutonomyConfig::default(),
             )),
+            qualex_telegram_only: false,
         });
 
         process_channel_message(
@@ -8675,6 +8802,7 @@ BTC is currently around $65,000 based on latest tool output."#
             approval_manager: Arc::new(ApprovalManager::from_config(
                 &crate::config::AutonomyConfig::default(),
             )),
+            qualex_telegram_only: false,
         });
 
         process_channel_message(
@@ -9196,6 +9324,7 @@ BTC is currently around $65,000 based on latest tool output."#
             approval_manager: Arc::new(ApprovalManager::from_config(
                 &crate::config::AutonomyConfig::default(),
             )),
+            qualex_telegram_only: false,
         });
 
         process_channel_message(
@@ -9286,6 +9415,7 @@ BTC is currently around $65,000 based on latest tool output."#
             approval_manager: Arc::new(ApprovalManager::from_config(
                 &crate::config::AutonomyConfig::default(),
             )),
+            qualex_telegram_only: false,
         });
 
         process_channel_message(
@@ -9376,6 +9506,7 @@ BTC is currently around $65,000 based on latest tool output."#
             approval_manager: Arc::new(ApprovalManager::from_config(
                 &crate::config::AutonomyConfig::default(),
             )),
+            qualex_telegram_only: false,
         });
 
         process_channel_message(
@@ -10007,6 +10138,7 @@ BTC is currently around $65,000 based on latest tool output."#;
             approval_manager: Arc::new(ApprovalManager::from_config(
                 &crate::config::AutonomyConfig::default(),
             )),
+            qualex_telegram_only: false,
         });
 
         // Simulate a photo attachment message with [IMAGE:] marker.
@@ -10078,6 +10210,7 @@ BTC is currently around $65,000 based on latest tool output."#;
             approval_manager: Arc::new(ApprovalManager::from_config(
                 &crate::config::AutonomyConfig::default(),
             )),
+            qualex_telegram_only: false,
         });
 
         process_channel_message(

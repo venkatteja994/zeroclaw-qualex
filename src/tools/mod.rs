@@ -51,6 +51,7 @@ pub mod pdf_read;
 pub mod process;
 pub mod proxy_config;
 pub mod pushover;
+pub mod qualex_completion;
 pub mod schedule;
 pub mod schema;
 pub mod screenshot;
@@ -100,6 +101,7 @@ pub use pdf_read::PdfReadTool;
 pub use process::ProcessTool;
 pub use proxy_config::ProxyConfigTool;
 pub use pushover::PushoverTool;
+pub use qualex_completion::QualexCompletionTool;
 pub use schedule::ScheduleTool;
 #[allow(unused_imports)]
 pub use schema::{CleaningStrategy, SchemaCleanr};
@@ -346,6 +348,12 @@ pub fn all_tools_with_runtime(
             http_config.max_response_size,
             http_config.timeout_secs,
             http_config.user_agent.clone(),
+        )));
+    }
+
+    if root_config.qualex.enabled {
+        tool_arcs.push(Arc::new(QualexCompletionTool::new(
+            root_config.qualex.clone(),
         )));
     }
 
@@ -657,6 +665,45 @@ mod tests {
         assert!(names.contains(&"model_routing_config"));
         assert!(names.contains(&"pushover"));
         assert!(names.contains(&"proxy_config"));
+    }
+
+    #[test]
+    fn all_tools_includes_qualex_completion_when_qualex_enabled() {
+        let tmp = TempDir::new().unwrap();
+        let security = Arc::new(SecurityPolicy::default());
+        let mem_cfg = MemoryConfig {
+            backend: "markdown".into(),
+            ..MemoryConfig::default()
+        };
+        let mem: Arc<dyn Memory> =
+            Arc::from(crate::memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+
+        let mut cfg = test_config(&tmp);
+        cfg.qualex.enabled = true;
+        cfg.qualex.base_url = Some("http://localhost:3341".to_string());
+        cfg.qualex.username = Some("test_user".to_string());
+        cfg.qualex.password = Some("test_pass".to_string());
+
+        let tools = all_tools(
+            Arc::new(Config::default()),
+            &security,
+            mem,
+            None,
+            None,
+            &BrowserConfig::default(),
+            &crate::config::HttpRequestConfig::default(),
+            &crate::config::WebFetchConfig::default(),
+            tmp.path(),
+            &HashMap::new(),
+            None,
+            &cfg,
+        );
+        let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
+        assert!(
+            names.contains(&"qualex_completion"),
+            "qualex_completion should be in tools when [qualex] enabled; got: {:?}",
+            names
+        );
     }
 
     #[test]

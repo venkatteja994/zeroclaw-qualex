@@ -224,6 +224,11 @@ pub struct Config {
     #[serde(default)]
     pub web_search: WebSearchConfig,
 
+    /// Qualex (QLX-GPT) completion tool configuration (`[qualex]`).
+    /// When enabled, provides a tool that logs in to Qualex and calls its completions API.
+    #[serde(default)]
+    pub qualex: QualexConfig,
+
     /// Proxy configuration for outbound HTTP/HTTPS/SOCKS5 traffic (`[proxy]`).
     #[serde(default)]
     pub proxy: ProxyConfig,
@@ -1424,6 +1429,60 @@ impl Default for WebSearchConfig {
             max_results: default_web_search_max_results(),
             timeout_secs: default_web_search_timeout_secs(),
             user_agent: default_user_agent(),
+        }
+    }
+}
+
+// ── Qualex (QLX-GPT) ───────────────────────────────────────────────────────
+
+/// Qualex completion tool configuration (`[qualex]` section).
+///
+/// When enabled, the `qualex_completion` tool is available. It logs in to the
+/// Qualex API (POST /login), obtains a JWT, then calls POST /completions with
+/// the user message and returns the reply.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct QualexConfig {
+    /// Enable the `qualex_completion` tool.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Qualex backend base URL (e.g. "http://localhost:3341").
+    #[serde(default)]
+    pub base_url: Option<String>,
+    /// Username or email for Qualex login.
+    #[serde(default)]
+    pub username: Option<String>,
+    /// Password for Qualex login.
+    #[serde(default)]
+    pub password: Option<String>,
+    /// Request timeout in seconds for login and completions (default: 60).
+    #[serde(default = "default_qualex_timeout_secs")]
+    pub timeout_secs: u64,
+    /// When true, ZeroClaw starts the Qualex backend process at channel startup (requires start_command).
+    #[serde(default)]
+    pub auto_start: bool,
+    /// Command to run to start the Qualex backend (e.g. "npm run start" or "python app.py"). Used when auto_start is true.
+    #[serde(default)]
+    pub start_command: Option<String>,
+    /// Working directory for start_command (optional). Defaults to current directory if not set.
+    #[serde(default)]
+    pub working_dir: Option<String>,
+}
+
+fn default_qualex_timeout_secs() -> u64 {
+    60
+}
+
+impl Default for QualexConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            base_url: None,
+            username: None,
+            password: None,
+            timeout_secs: default_qualex_timeout_secs(),
+            auto_start: false,
+            start_command: None,
+            working_dir: None,
         }
     }
 }
@@ -4645,6 +4704,7 @@ impl Default for Config {
             multimodal: MultimodalConfig::default(),
             web_fetch: WebFetchConfig::default(),
             web_search: WebSearchConfig::default(),
+            qualex: QualexConfig::default(),
             proxy: ProxyConfig::default(),
             identity: IdentityConfig::default(),
             cost: CostConfig::default(),
@@ -6463,7 +6523,6 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
-    use tempfile::TempDir;
     use tokio::sync::{Mutex, MutexGuard};
     use tokio::test;
     use tokio_stream::wrappers::ReadDirStream;
@@ -6599,7 +6658,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     async fn save_sets_config_permissions_on_new_file() {
-        let temp = TempDir::new().expect("temp dir");
+        let temp = tempfile::TempDir::new().expect("temp dir");
         let config_path = temp.path().join("config.toml");
         let workspace_dir = temp.path().join("workspace");
 
@@ -6901,6 +6960,7 @@ default_temperature = 0.7
             multimodal: MultimodalConfig::default(),
             web_fetch: WebFetchConfig::default(),
             web_search: WebSearchConfig::default(),
+            qualex: QualexConfig::default(),
             proxy: ProxyConfig::default(),
             agent: AgentConfig::default(),
             identity: IdentityConfig::default(),
@@ -7269,6 +7329,7 @@ tool_dispatcher = "xml"
             multimodal: MultimodalConfig::default(),
             web_fetch: WebFetchConfig::default(),
             web_search: WebSearchConfig::default(),
+            qualex: QualexConfig::default(),
             proxy: ProxyConfig::default(),
             agent: AgentConfig::default(),
             identity: IdentityConfig::default(),
