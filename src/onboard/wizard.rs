@@ -6,8 +6,8 @@ use crate::config::schema::{
 use crate::config::{
     AutonomyConfig, BrowserConfig, ChannelsConfig, ComposioConfig, Config, DiscordConfig,
     HeartbeatConfig, HttpRequestConfig, IMessageConfig, LarkConfig, MatrixConfig, MemoryConfig,
-    ObservabilityConfig, RuntimeConfig, SecretsConfig, SlackConfig, StorageConfig, TelegramConfig,
-    WebFetchConfig, WebSearchConfig, WebhookConfig,
+    ObservabilityConfig, QualexConfig, RuntimeConfig, SecretsConfig, SlackConfig, StorageConfig,
+    TelegramConfig, WebFetchConfig, WebSearchConfig, WebhookConfig,
 };
 use crate::hardware::{self, HardwareConfig};
 use crate::memory::{
@@ -20,7 +20,7 @@ use crate::providers::{
 };
 use anyhow::{bail, Context, Result};
 use console::style;
-use dialoguer::{Confirm, Input, Select};
+use dialoguer::{Confirm, Input, Password, Select};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -104,6 +104,7 @@ pub async fn run_wizard(force: bool) -> Result<Config> {
 
     print_step(3, 10, "Channels (How You Talk to ZeroClaw)");
     let channels_config = setup_channels()?;
+    let qualex_config = setup_qualex_optional(&channels_config)?;
 
     print_step(4, 10, "Tunnel (Expose to Internet)");
     let tunnel_config = setup_tunnel()?;
@@ -170,6 +171,7 @@ pub async fn run_wizard(force: bool) -> Result<Config> {
         multimodal: crate::config::MultimodalConfig::default(),
         web_fetch: web_fetch_config,
         web_search: web_search_config,
+        qualex: qualex_config,
         proxy: crate::config::ProxyConfig::default(),
         identity: crate::config::IdentityConfig::default(),
         cost: crate::config::CostConfig::default(),
@@ -244,6 +246,7 @@ pub async fn run_channels_repair_wizard() -> Result<Config> {
 
     print_step(1, 1, "Channels (How You Talk to ZeroClaw)");
     config.channels_config = setup_channels()?;
+    config.qualex = setup_qualex_optional(&config.channels_config)?;
     config.save().await?;
     persist_workspace_selection(&config.config_path).await?;
 
@@ -528,6 +531,7 @@ async fn run_quick_setup_with_home(
         multimodal: crate::config::MultimodalConfig::default(),
         web_fetch: crate::config::WebFetchConfig::default(),
         web_search: crate::config::WebSearchConfig::default(),
+        qualex: crate::config::QualexConfig::default(),
         proxy: crate::config::ProxyConfig::default(),
         identity: crate::config::IdentityConfig::default(),
         cost: crate::config::CostConfig::default(),
@@ -5289,6 +5293,67 @@ fn setup_channels() -> Result<ChannelsConfig> {
     );
 
     Ok(config)
+}
+
+/// If Telegram is configured, optionally prompt for Qualex (base URL + login).
+/// Saves the end user from editing config by hand — they enter credentials in the wizard.
+fn setup_qualex_optional(channels_config: &ChannelsConfig) -> Result<QualexConfig> {
+    if channels_config.telegram.is_none() {
+        return Ok(QualexConfig::default());
+    }
+
+    println!();
+    println!(
+        "  {} {}",
+        style("Qualex (optional)").white().bold(),
+        style("— use Qualex for every Telegram reply").dim()
+    );
+    print_bullet("Qualex answers Telegram messages using its own LLM and RAG.");
+    print_bullet("Create a profile in Qualex first, then enter the same login below.");
+    println!();
+
+    let use_qualex = Confirm::new()
+        .with_prompt("  Use Qualex for Telegram replies? (every message → Qualex)")
+        .default(false)
+        .interact()?;
+
+    if !use_qualex {
+        return Ok(QualexConfig::default());
+    }
+
+    print_bullet("Qualex backend URL is fixed to http://localhost:3341 (edit config to change).");
+    let username: String = Input::new()
+        .with_prompt("  Qualex username (same as your Qualex profile)")
+        .interact_text()?;
+
+    let password: String = Password::new()
+        .with_prompt("  Qualex password")
+        .interact()
+        .context("Qualex password input")?;
+
+    if username.trim().is_empty() || password.trim().is_empty() {
+        println!(
+            "  {} Qualex skipped — username and password are required.",
+            style("→").yellow()
+        );
+        return Ok(QualexConfig::default());
+    }
+
+    println!(
+        "  {} Qualex enabled for Telegram (http://localhost:3341).",
+        style("✓").green().bold()
+    );
+
+    Ok(QualexConfig {
+        enabled: true,
+        base_url: Some("http://localhost:3341".to_string()),
+        username: Some(username.trim().to_string()),
+        password: Some(password.trim().to_string()),
+        timeout_secs: 30,
+        auto_start: false,
+        start_command: None,
+        working_dir: None,
+    })
 }
 
 // ── Step 4: Tunnel ──────────────────────────────────────────────

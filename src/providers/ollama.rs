@@ -199,6 +199,35 @@ impl OllamaProvider {
             .to_string()
     }
 
+    /// Ollama expects each property's `type` to be a string; JSON Schema allows `type: ["string", "null"]`.
+    /// Normalize so Ollama's Go API does not fail with "cannot unmarshal array into ... type string".
+    fn normalize_tools_for_ollama(tools: &[serde_json::Value]) -> Vec<serde_json::Value> {
+        tools
+            .iter()
+            .map(|t| {
+                let mut tool = t.clone();
+                if let Some(func) = tool.get_mut("function").and_then(|f| f.as_object_mut()) {
+                    if let Some(params) = func.get_mut("parameters").and_then(|p| p.as_object_mut()) {
+                        if let Some(props) = params.get_mut("properties").and_then(|p| p.as_object_mut()) {
+                            for (_key, prop) in props.iter_mut() {
+                                if let Some(ty) = prop.as_object_mut().and_then(|o| o.get_mut("type")) {
+                                    if let Some(arr) = ty.as_array() {
+                                        if let Some(first) = arr.first() {
+                                            if let Some(s) = first.as_str() {
+                                                *ty = serde_json::Value::String(s.to_string());
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                tool
+            })
+            .collect()
+    }
+
     fn build_chat_request(
         &self,
         messages: Vec<Message>,
@@ -212,7 +241,7 @@ impl OllamaProvider {
             stream: false,
             options: Options { temperature },
             think: self.reasoning_enabled,
-            tools: tools.map(|t| t.to_vec()),
+            tools: tools.map(|t| Self::normalize_tools_for_ollama(t)),
         }
     }
 
